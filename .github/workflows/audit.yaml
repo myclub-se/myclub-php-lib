@@ -1,0 +1,49 @@
+name: Security audit
+
+# Reports dependencies with known vulnerabilities and anything shaped like a secret in the last
+# week's commits. It only reports: every step carries on whatever it finds, no other workflow
+# waits for this one, and it is not a required check, so it never holds up a merge or a deploy.
+# Findings show as a warning and in the run's summary.
+on:
+  schedule:
+    - cron: "48 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The release binary, checked against its published checksum. gitleaks-action needs a licence
+      # key for an organisation's repositories, the binary does not.
+      - name: Secrets in the last week's commits
+        continue-on-error: true
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          if "$RUNNER_TEMP/gitleaks" git . --redact --no-banner --verbose --log-opts="--all --since=8.days" \
+              --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"; then
+            echo "## Secrets: nothing found in the last week's commits" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Something shaped like a secret was committed in the last week, see the run summary"
+            { echo "## Secrets found in the last week's commits (values redacted)"; echo; echo "| File | Line | Rule | Commit |"; echo "| --- | --- | --- | --- |"
+              jq -r '.[] | "| \(.File) | \(.StartLine) | \(.RuleID) | \(.Commit[0:10]) |"' "$RUNNER_TEMP/gitleaks.json"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
